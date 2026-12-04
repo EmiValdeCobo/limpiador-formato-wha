@@ -1,13 +1,29 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { cleanWhatsAppText } from '../lib/cleanWhatsAppText';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { cleanWhatsAppTextWithStats } from '../lib/cleanWhatsAppText';
+import ThemeSelector from './ThemeSelector';
 import styles from './page.module.css';
 
-const HEADER_HINT = /^\s*\[?\d{1,4}[./-]\d{1,2}[./-]\d{2,4}|^\s*\[\d{1,2}:\d{2}/;
+// Todo vive en memoria: el chat nunca se guarda ni se envía.
+
+const DEBOUNCE_MS = 150;
+const COPIED_MS = 2000;
+const UNDO_MS = 5000;
+
+const EXAMPLE = [
+  '[10:32, 14/3/2024] Juan Pérez: ¿Llegas a las 6?',
+  '[10:33, 14/3/2024] Ana: Sí, voy saliendo.',
+  'Llevo el pastel.',
+  '[10:35, 14/3/2024] Juan Pérez: Perfecto, aquí te espero',
+].join('\n');
 
 function countLines(text) {
   return text ? text.split('\n').length : 0;
+}
+
+function plural(n, one, many) {
+  return `${n.toLocaleString('es')} ${n === 1 ? one : many}`;
 }
 
 async function copyToClipboard(text) {
@@ -30,145 +46,247 @@ async function copyToClipboard(text) {
 
 export default function HomePage() {
   const [inputText, setInputText] = useState('');
-  const [cleanedText, setCleanedText] = useState('');
-  const [removed, setRemoved] = useState(null);
-  const [copyState, setCopyState] = useState('idle'); // idle | copied | error
-  const timeoutRef = useRef(null);
+  const [result, setResult] = useState({ text: '', headers: 0 });
+  const [copied, setCopied] = useState(false);
+  // Mensaje de estado: { tone: 'success' | 'warning' | 'error', text, undo? }
+  const [notice, setNotice] = useState(null);
+  const [undoText, setUndoText] = useState(null);
+
+  const inputRef = useRef(null);
   const outputRef = useRef(null);
+  const copiedTimer = useRef(null);
+  const undoTimer = useRef(null);
 
-  useEffect(() => () => clearTimeout(timeoutRef.current), []);
-
-  const inputLines = useMemo(() => countLines(inputText), [inputText]);
-
-  const handleClean = useCallback(() => {
-    if (!inputText.trim()) return;
-    const result = cleanWhatsAppText(inputText);
-    const headers = inputText.split('\n').filter((l) => HEADER_HINT.test(l)).length;
-    setCleanedText(result);
-    setRemoved(result === inputText ? 0 : headers);
-    setCopyState('idle');
+  // Limpieza automática con debounce
+  useEffect(() => {
+    if (!inputText.trim()) {
+      setResult({ text: '', headers: 0 });
+      return undefined;
+    }
+    const id = setTimeout(() => setResult(cleanWhatsAppTextWithStats(inputText)), DEBOUNCE_MS);
+    return () => clearTimeout(id);
   }, [inputText]);
 
-  const handleCopy = async () => {
-    if (!cleanedText) return;
+  useEffect(
+    () => () => {
+      clearTimeout(copiedTimer.current);
+      clearTimeout(undoTimer.current);
+    },
+    []
+  );
+
+  const hasInput = inputText.trim() !== '';
+  const hasOutput = result.text !== '';
+  const noFormat = hasOutput && result.headers === 0;
+
+  const handleCopy = useCallback(async () => {
+    if (!result.text) return;
     try {
-      await copyToClipboard(cleanedText);
-      setCopyState('copied');
+      await copyToClipboard(result.text);
+      setCopied(true);
+      setNotice({ tone: 'success', text: 'Texto copiado.' });
+      clearTimeout(copiedTimer.current);
+      copiedTimer.current = setTimeout(() => {
+        setCopied(false);
+        setNotice((n) => (n?.tone === 'success' ? null : n));
+      }, COPIED_MS);
     } catch {
-      setCopyState('error');
+      setNotice({ tone: 'error', text: 'No se pudo copiar. Selecciona el texto y usa Ctrl+C.' });
+      outputRef.current?.focus();
       outputRef.current?.select();
     }
-    clearTimeout(timeoutRef.current);
-    timeoutRef.current = setTimeout(() => setCopyState('idle'), 2000);
+  }, [result.text]);
+
+  // Ctrl/Cmd + Enter copia el resultado desde cualquier parte
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        handleCopy();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleCopy]);
+
+  const changeInput = (value) => {
+    setInputText(value);
+    setCopied(false);
+    setNotice(null);
+    setUndoText(null);
   };
 
-  const handleReset = () => {
-    setInputText('');
-    setCleanedText('');
-    setRemoved(null);
-    setCopyState('idle');
-  };
-
-  const handleKeyDown = (e) => {
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-      e.preventDefault();
-      handleClean();
+  const handlePaste = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text) throw new Error('empty');
+      changeInput(text);
+    } catch {
+      setNotice({ tone: 'warning', text: 'Usa Ctrl+V dentro del cuadro.' });
     }
+    inputRef.current?.focus();
   };
 
-  let status = '—';
-  if (removed === 0) status = 'Sin encabezados reconocibles';
-  else if (removed > 0) status = `${removed} ${removed === 1 ? 'encabezado quitado' : 'encabezados quitados'}`;
+  const handleExample = () => {
+    changeInput(EXAMPLE);
+    inputRef.current?.focus();
+  };
+
+  const handleClear = () => {
+    const previous = inputText;
+    setInputText('');
+    setResult({ text: '', headers: 0 });
+    setCopied(false);
+    setUndoText(previous);
+    setNotice({ tone: 'success', text: 'Chat borrado.', undo: true });
+    clearTimeout(undoTimer.current);
+    undoTimer.current = setTimeout(() => {
+      setUndoText(null);
+      setNotice((n) => (n?.undo ? null : n));
+    }, UNDO_MS);
+    inputRef.current?.focus();
+  };
+
+  const handleUndo = () => {
+    clearTimeout(undoTimer.current);
+    if (undoText !== null) setInputText(undoText);
+    setUndoText(null);
+    setNotice(null);
+    inputRef.current?.focus();
+  };
+
+  const inputLines = countLines(inputText);
+  const outputLines = countLines(result.text);
 
   return (
     <div className={styles.page}>
-      <div className={styles.container}>
-        <header className={styles.header}>
-          <div className={styles.brand}>
-            <h1 className={styles.title}>
-              limpio<span className={styles.dot}>.</span>
-            </h1>
-            <p className={styles.subtitle}>
-              Quita fechas, horas y nombres de chats copiados de WhatsApp.
-            </p>
-          </div>
-          <p className={styles.meta}>Todo ocurre en tu navegador · nada se envía</p>
-        </header>
+      <header className={styles.header}>
+        <div className={styles.brand}>
+          <h1 className={styles.title}>
+            limpio<span className={styles.dot}>.</span>
+          </h1>
+          <p className={styles.subtitle}>Quita fechas, horas y nombres de chats copiados de WhatsApp.</p>
+          <p className={styles.privacy}>Todo ocurre en tu navegador. El chat no se envía ni se guarda.</p>
+        </div>
+        <ThemeSelector />
+      </header>
 
-        <main className={styles.grid}>
-          <section className={styles.panel}>
-            <div className={styles.panelHead}>
-              <label htmlFor="whatsapp-input" className={styles.label}>
-                01 — Pega el chat
-              </label>
-              <span className={styles.count}>{inputLines} líneas</span>
-            </div>
+      <main className={styles.grid}>
+        <section className={styles.panel} aria-labelledby="input-label">
+          <div className={styles.panelHead}>
+            <label id="input-label" htmlFor="whatsapp-input" className={styles.label}>
+              Chat original
+            </label>
+            {hasInput && <span className={styles.count}>{plural(inputLines, 'línea', 'líneas')}</span>}
+          </div>
+
+          <div className={styles.field}>
             <textarea
               id="whatsapp-input"
+              ref={inputRef}
               className={styles.textarea}
               value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder={'[10:32, 14/3/2024] Juan Pérez: ¿Llegas a las 6?\n[10:33, 14/3/2024] Ana: Sí, voy saliendo'}
+              onChange={(e) => changeInput(e.target.value)}
               spellCheck={false}
               autoComplete="off"
+              aria-describedby="input-help"
             />
-            <div className={`${styles.actions} ${styles.desktopOnly}`}>
-              <button type="button" className={styles.primary} onClick={handleClean} disabled={!inputText.trim()}>
-                Limpiar texto
-              </button>
-              <button type="button" className={styles.ghost} onClick={handleReset} disabled={!inputText && !cleanedText}>
-                Borrar
-              </button>
-            </div>
-          </section>
-
-          <section className={styles.panel}>
-            <div className={styles.panelHead}>
-              <label htmlFor="whatsapp-output" className={styles.label}>
-                02 — Copia el resultado
-              </label>
-              <span className={styles.status} aria-live="polite">
-                {status}
-              </span>
-            </div>
-            <textarea
-              id="whatsapp-output"
-              ref={outputRef}
-              className={`${styles.textarea} ${styles.output}`}
-              value={cleanedText}
-              readOnly
-              placeholder="Aquí aparece el texto limpio."
-            />
-            <div className={`${styles.actions} ${styles.desktopOnly}`}>
-              <button type="button" className={styles.accent} onClick={handleCopy} disabled={!cleanedText}>
-                {copyState === 'copied' ? 'Copiado' : 'Copiar resultado'}
-              </button>
-            </div>
-            {copyState === 'error' && (
-              <p className={styles.error} role="alert">
-                No se pudo copiar. El texto quedó seleccionado: cópialo a mano.
-              </p>
+            {!inputText && (
+              <div className={styles.empty}>
+                <p id="input-help" className={styles.emptyText}>
+                  Pega aquí un chat copiado de WhatsApp. Se limpia al momento.
+                </p>
+                <div className={styles.emptyActions}>
+                  <button type="button" className={styles.secondary} onClick={handlePaste}>
+                    Pegar
+                  </button>
+                  <button type="button" className={styles.textButton} onClick={handleExample}>
+                    Probar con un ejemplo
+                  </button>
+                </div>
+              </div>
             )}
-          </section>
-        </main>
+          </div>
 
-        <footer className={styles.footer}>
-          <span>
-            Formatos: <code>[10:32, 14/3/2024]</code> y <code>14/3/24, 10:32 -</code>
-          </span>
-          <span className={styles.desktopOnlyInline}>Atajo: Ctrl + Enter limpia</span>
-        </footer>
-      </div>
+          <div className={styles.actions}>
+            <details className={styles.formats}>
+              <summary>Formatos admitidos</summary>
+              <ul>
+                <li>
+                  <code>[10:32, 14/3/2024] Ana: Hola</code>
+                  <span>WhatsApp Web, iPhone y escritorio</span>
+                </li>
+                <li>
+                  <code>14/3/24, 10:32 - Ana: Hola</code>
+                  <span>Android y chats exportados</span>
+                </li>
+                <li>
+                  <code>[25/11, 8:41 p. m.] Ana: Hola</code>
+                  <span>Mensajes del año en curso</span>
+                </li>
+              </ul>
+            </details>
+            <button type="button" className={styles.textButton} onClick={handleClear} disabled={!inputText}>
+              Borrar
+            </button>
+          </div>
+        </section>
 
-      <div className={styles.mobileBar}>
-        <button type="button" className={styles.primary} onClick={handleClean} disabled={!inputText.trim()}>
-          Limpiar
-        </button>
-        <button type="button" className={styles.accent} onClick={handleCopy} disabled={!cleanedText}>
-          {copyState === 'copied' ? 'Copiado' : 'Copiar'}
-        </button>
-      </div>
+        <section className={styles.panel} aria-labelledby="output-label">
+          <div className={styles.panelHead}>
+            <label id="output-label" htmlFor="whatsapp-output" className={styles.label}>
+              Texto limpio
+            </label>
+            {hasOutput && (
+              <span className={styles.count}>
+                {plural(outputLines, 'línea', 'líneas')}
+                {result.headers > 0 && `, ${plural(result.headers, 'encabezado quitado', 'encabezados quitados')}`}
+              </span>
+            )}
+          </div>
+
+          <textarea
+            id="whatsapp-output"
+            ref={outputRef}
+            className={`${styles.textarea} ${styles.output}`}
+            value={result.text}
+            readOnly
+            placeholder="Aquí aparecerá el texto sin fechas ni nombres."
+          />
+
+          <div className={styles.copyBar}>
+            <div className={styles.status} aria-live="polite">
+              {noFormat && !notice && (
+                <p className={styles.warning}>
+                  No encontramos fechas ni nombres de WhatsApp. Revisa los formatos admitidos.
+                </p>
+              )}
+              {notice && (
+                <p className={styles[notice.tone]} role={notice.tone === 'error' ? 'alert' : undefined}>
+                  {notice.text}
+                  {notice.undo && undoText !== null && (
+                    <>
+                      {' '}
+                      <button type="button" className={styles.inlineButton} onClick={handleUndo}>
+                        Deshacer
+                      </button>
+                    </>
+                  )}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              className={styles.primary}
+              onClick={handleCopy}
+              disabled={!hasOutput}
+              aria-keyshortcuts="Control+Enter Meta+Enter"
+            >
+              {copied ? 'Copiado' : 'Copiar resultado'}
+            </button>
+          </div>
+        </section>
+      </main>
     </div>
   );
 }

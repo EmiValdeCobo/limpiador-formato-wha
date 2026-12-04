@@ -1,5 +1,5 @@
 // Cache simple: red primero para HTML, caché primero para estáticos.
-const CACHE = 'limpio-v1';
+const CACHE = 'limpio-v2';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(['/'])));
